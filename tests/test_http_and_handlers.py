@@ -88,3 +88,127 @@ def test_check_finds_offer_from_keyed_payload(monkeypatch):
                         lambda bp: cardtrader._products_from_payload(payload))
     cheapest = price_checker.check_card_price({"blueprint_ids": [4459], "foil": False})
     assert cheapest["id"] == 7
+
+
+# ---------------------------------------------------------------------------
+# Edition and condition through the handlers
+# ---------------------------------------------------------------------------
+
+import asyncio
+from unittest.mock import AsyncMock, MagicMock
+
+import watchlist
+
+
+def _msg_update(text):
+    update = MagicMock()
+    update.message.text = text
+    update.message.reply_text = AsyncMock()
+    update.message.from_user.username = "tester"
+    return update
+
+
+def _replies(update):
+    return [c.args[0] for c in update.message.reply_text.call_args_list]
+
+
+PRINTINGS = [{"id": "aaa", "set": "mh2", "name": "Ragavan, Nimble Pilferer"},
+             {"id": "bbb", "set": "2x2", "name": "Ragavan, Nimble Pilferer"}]
+
+
+def test_add_with_set_and_condition(tmp_watchlist, monkeypatch):
+    monkeypatch.setattr(scryfall, "search_card", lambda name: PRINTINGS)
+    seen = {}
+
+    def resolve(name, printings, sets=None):
+        seen["sets"] = sets
+        return [1001]
+    monkeypatch.setattr(cardtrader, "resolve_blueprint_ids", resolve)
+
+    update = _msg_update("/add Ragavan 50 set:mh2 cond:nm")
+    asyncio.run(bot.cmd_add(update, None))
+    assert seen["sets"] == ["mh2"]
+    [entry] = watchlist.get_all()
+    assert entry["sets"] == ["mh2"] and entry["min_condition"] == "NM"
+    assert "MH2" in _replies(update)[-1] and "NM+" in _replies(update)[-1]
+
+
+def test_add_with_unknown_set_is_refused(tmp_watchlist, monkeypatch):
+    monkeypatch.setattr(scryfall, "search_card", lambda name: PRINTINGS)
+    monkeypatch.setattr(cardtrader, "resolve_blueprint_ids",
+                        lambda *a, **k: (_ for _ in ()).throw(AssertionError("not called")))
+    update = _msg_update("/add Ragavan 50 set:lea")
+    asyncio.run(bot.cmd_add(update, None))
+    assert watchlist.get_all() == []
+    assert "not printed in: LEA" in _replies(update)[-1]
+    assert "2X2, MH2" in _replies(update)[-1]
+
+
+def test_remove_by_number(tmp_watchlist):
+    watchlist.add_card("A", False, 1.0, [1])
+    update = _msg_update("/remove 1")
+    asyncio.run(bot.cmd_remove(update, None))
+    assert watchlist.get_all() == []
+    assert "Removed #1 A" in _replies(update)[-1]
+
+
+def test_list_is_sent_as_html(tmp_watchlist):
+    watchlist.add_card("A & B", False, 1.0, [1])
+    update = _msg_update("/list")
+    asyncio.run(bot.cmd_list(update, None))
+    call = update.message.reply_text.call_args
+    assert call.kwargs["parse_mode"] == "HTML"
+    assert "A &amp; B" in call.args[0]
+
+
+def test_check_by_number_uses_watch_filters(tmp_watchlist, monkeypatch):
+    import price_checker
+    watchlist.add_card("Ragavan", False, 50.0, [1], sets=["mh2"], min_condition="NM")
+    offers = [{"blueprint_id": 1, "price": {"cents": c, "currency": "EUR"},
+               "properties_hash": {"condition": cond, "mtg_language": "en", "mtg_foil": False},
+               "user": {"username": "s", "country_code": "IT"},
+               "expansion": {"code": code, "name_en": "x"}}
+              for c, cond, code in [(3000, "Slightly Played", "mh2"),   # below NM
+                                    (3500, "Near Mint", "2x2"),         # other set
+                                    (4500, "Near Mint", "mh2")]]        # the match
+    monkeypatch.setattr(price_checker, "get_marketplace_products", lambda bp: offers)
+    update = _msg_update("/check 1")
+    asyncio.run(bot.cmd_check(update, None))
+    text = _replies(update)[-1]
+    assert "45.00" in text and "30.00" not in text and "35.00" not in text
+    assert watchlist.get_all()[0]["last_price_cents"] == 4500
+
+
+def test_sets_command(monkeypatch):
+    import price_checker
+    monkeypatch.setattr(scryfall, "search_card", lambda name: PRINTINGS)
+    monkeypatch.setattr(cardtrader, "resolve_printings", lambda name, p: {
+        "mh2": {"name": "Modern Horizons 2", "blueprint_ids": [1]},
+        "2x2": {"name": "Double Masters 2022", "blueprint_ids": [2]}})
+    prices = {1: 4500, 2: 3900}
+    monkeypatch.setattr(price_checker, "get_marketplace_products", lambda bp: [
+        {"blueprint_id": bp, "price": {"cents": prices[bp]},
+         "properties_hash": {"condition": "Near Mint", "mtg_language": "en", "mtg_foil": False}}])
+    update = _msg_update("/sets Ragavan")
+    asyncio.run(bot.cmd_sets(update, None))
+    text = _replies(update)[-1]
+    assert text.index("2X2") < text.index("MH2")  # cheapest first
+    assert "39.00" in text and "45.00" in text
+
+
+def test_scheduled_alert_is_html_and_marks_the_watch(tmp_watchlist, monkeypatch):
+    import price_checker
+    watchlist.add_card("Ragavan", False, 50.0, [1], sets=["mh2"], min_condition="NM")
+    watchlist.add_card("Ragavan", False, 10.0, [1])  # same card, not met
+    monkeypatch.setattr(price_checker, "get_marketplace_products", lambda bp: [
+        {"blueprint_id": 1, "price": {"cents": 4500, "currency": "EUR"},
+         "properties_hash": {"condition": "Near Mint", "mtg_language": "en", "mtg_foil": False},
+         "user": {"username": "s", "country_code": "IT"}, "expansion": {"code": "mh2", "name_en": "MH2"}}])
+    monkeypatch.setattr(price_checker.time, "sleep", lambda s: None)
+    app = MagicMock()
+    app.bot.send_message = AsyncMock()
+    asyncio.run(bot.scheduled_price_check(app))
+    assert app.bot.send_message.await_count == 1
+    assert app.bot.send_message.call_args.kwargs["parse_mode"] == "HTML"
+    first, second = watchlist.get_all()
+    assert first["last_alerted"] is not None and second["last_alerted"] is None

@@ -155,6 +155,36 @@ class TestResolveBlueprintIds:
         # Should not error, just skip unknown
 
 
+class TestSetsFilter:
+    @responses.activate
+    def test_resolve_only_chosen_sets(self):
+        responses.add(responses.GET, f"{BASE_URL}/expansions",
+                      json=[{"id": 100, "game_id": 1, "code": "MH2"},
+                            {"id": 200, "game_id": 1, "code": "2X2"}])
+        responses.add(responses.GET, f"{BASE_URL}/blueprints/export",
+                      json=[{"id": 1001, "scryfall_id": "aaa"}])
+        printings = [{"id": "aaa", "set": "mh2"}, {"id": "bbb", "set": "2x2"}]
+        assert cardtrader.resolve_blueprint_ids("Card", printings, sets=["MH2"]) == [1001]
+        # only MH2's blueprints were fetched
+        bp_calls = [c for c in responses.calls if "blueprints" in c.request.url]
+        assert len(bp_calls) == 1 and "expansion_id=100" in bp_calls[0].request.url
+
+    @responses.activate
+    def test_resolve_printings_groups_by_set(self):
+        responses.add(responses.GET, f"{BASE_URL}/expansions",
+                      json=[{"id": 100, "game_id": 1, "code": "MH2"},
+                            {"id": 200, "game_id": 1, "code": "2X2"}])
+        responses.add(responses.GET, f"{BASE_URL}/blueprints/export",
+                      json=[{"id": 2001, "scryfall_id": "bbb"}])   # 2x2 (sorted first)
+        responses.add(responses.GET, f"{BASE_URL}/blueprints/export",
+                      json=[{"id": 1001, "scryfall_id": "aaa"}])   # mh2
+        printings = [{"id": "aaa", "set": "mh2", "set_name": "Modern Horizons 2"},
+                     {"id": "bbb", "set": "2x2", "set_name": "Double Masters 2022"}]
+        result = cardtrader.resolve_printings("Card", printings)
+        assert result == {"2x2": {"name": "Double Masters 2022", "blueprint_ids": [2001]},
+                          "mh2": {"name": "Modern Horizons 2", "blueprint_ids": [1001]}}
+
+
 class TestRetryLogic:
     @responses.activate
     def test_retries_on_429_then_succeeds(self, monkeypatch):

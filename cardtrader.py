@@ -118,20 +118,25 @@ def get_marketplace_products(blueprint_id: int) -> list[dict]:
     return products
 
 
-def resolve_blueprint_ids(card_name: str, scryfall_printings: list[dict]) -> list[int]:
-    """Given Scryfall printings, resolve CardTrader blueprint IDs.
+def resolve_printings(card_name: str, scryfall_printings: list[dict]) -> dict[str, dict]:
+    """Group a card's CardTrader blueprints by set.
 
-    Maps scryfall set codes -> CardTrader expansion IDs, fetches blueprints,
-    and matches by scryfall_id.
+    Maps Scryfall set codes to CardTrader expansion IDs, fetches each
+    expansion's blueprints and matches them by scryfall_id. Returns
+    {set_code (lowercase): {"name": set name, "blueprint_ids": [...]}} for the
+    sets that have at least one blueprint.
     """
     expansions = get_expansions()
     scryfall_ids = {p["id"] for p in scryfall_printings}
-    set_codes = {p["set"].lower() for p in scryfall_printings}
+    set_names: dict[str, str] = {}
+    for p in scryfall_printings:
+        code = p["set"].lower()
+        set_names.setdefault(code, p.get("set_name") or code.upper())
 
-    blueprint_ids = []
+    result: dict[str, dict] = {}
     seen_expansion_ids = set()
 
-    for code in set_codes:
+    for code in sorted(set_names):
         exp_id = expansions.get(code)
         if exp_id is None or exp_id in seen_expansion_ids:
             continue
@@ -143,9 +148,24 @@ def resolve_blueprint_ids(card_name: str, scryfall_printings: list[dict]) -> lis
             logger.exception("Failed to fetch blueprints for expansion %s (id=%d)", code, exp_id)
             continue
 
-        for bp in blueprints:
-            if bp.get("scryfall_id") in scryfall_ids:
-                blueprint_ids.append(bp["id"])
+        ids = [bp["id"] for bp in blueprints if bp.get("scryfall_id") in scryfall_ids]
+        if ids:
+            result[code] = {"name": set_names[code], "blueprint_ids": ids}
 
+    return result
+
+
+def resolve_blueprint_ids(
+    card_name: str,
+    scryfall_printings: list[dict],
+    sets: list[str] | None = None,
+) -> list[int]:
+    """CardTrader blueprint IDs for a card, optionally only from some sets."""
+    printings = scryfall_printings
+    if sets:
+        wanted = {s.lower() for s in sets}
+        printings = [p for p in printings if p["set"].lower() in wanted]
+    by_set = resolve_printings(card_name, printings)
+    blueprint_ids = [bp for info in by_set.values() for bp in info["blueprint_ids"]]
     logger.info("Resolved %d blueprint IDs for '%s'", len(blueprint_ids), card_name)
     return blueprint_ids

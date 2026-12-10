@@ -2,27 +2,40 @@ import logging
 import time
 
 from cardtrader import get_marketplace_products
+from conditions import DEFAULT_MIN_CONDITION, meets
 
 logger = logging.getLogger(__name__)
 
+LANGUAGES = ("en", "it")
 
-def is_acceptable(product: dict, want_foil: bool) -> bool:
+
+def is_acceptable(
+    product: dict,
+    want_foil: bool,
+    min_condition: str = DEFAULT_MIN_CONDITION,
+    sets: list[str] | None = None,
+) -> bool:
     props = product.get("properties_hash", {})
-    condition_ok = props.get("condition") in ("Near Mint", "Slightly Played")
-    language_ok = props.get("mtg_language") in ("en", "it")
+    condition_ok = meets(props.get("condition"), min_condition)
+    language_ok = props.get("mtg_language") in LANGUAGES
     foil_ok = props.get("mtg_foil", False) == want_foil
     available = not product.get("on_vacation", False)
-    return condition_ok and language_ok and foil_ok and available
+    set_ok = True
+    if sets:
+        code = (product.get("expansion") or {}).get("code")
+        # Blueprints are already limited to the chosen sets; this only drops
+        # an offer whose expansion is known and is another one.
+        set_ok = code is None or code.lower() in sets
+    return condition_ok and language_ok and foil_ok and available and set_ok
 
 
-def check_card_price(card_entry: dict) -> dict | None:
-    """Check marketplace prices for a single card entry.
-
-    Returns the cheapest acceptable product, or None.
-    """
+def get_offers(card_entry: dict) -> list[dict]:
+    """All acceptable offers for a watch, cheapest first."""
     blueprint_ids = card_entry.get("blueprint_ids", [])
     want_foil = card_entry.get("foil", False)
-    all_acceptable = []
+    min_condition = card_entry.get("min_condition", DEFAULT_MIN_CONDITION)
+    sets = card_entry.get("sets") or None
+    acceptable = []
 
     for bp_id in blueprint_ids:
         try:
@@ -34,14 +47,17 @@ def check_card_price(card_entry: dict) -> dict | None:
         for p in products:
             if not isinstance(p, dict):
                 continue
-            if is_acceptable(p, want_foil):
-                all_acceptable.append(p)
+            if is_acceptable(p, want_foil, min_condition, sets):
+                acceptable.append(p)
 
-    if not all_acceptable:
-        return None
+    acceptable.sort(key=lambda p: p.get("price", {}).get("cents", float("inf")))
+    return acceptable
 
-    cheapest = min(all_acceptable, key=lambda p: p.get("price", {}).get("cents", float("inf")))
-    return cheapest
+
+def check_card_price(card_entry: dict) -> dict | None:
+    """The cheapest acceptable offer for a watch, or None."""
+    offers = get_offers(card_entry)
+    return offers[0] if offers else None
 
 
 def check_all_prices(entries: list[dict]) -> list[tuple[dict, dict | None]]:
@@ -56,3 +72,18 @@ def check_all_prices(entries: list[dict]) -> list[tuple[dict, dict | None]]:
         results.append((entry, cheapest))
         time.sleep(0.15)
     return results
+
+
+def cheapest_by_set(by_set: dict[str, dict], want_foil: bool) -> list[tuple[str, str, int | None]]:
+    """For /sets: (set code, set name, cheapest acceptable cents or None) per set.
+
+    Uses the default filter (SP or better, EN/IT) so that the numbers match
+    what a new watch without cond: would see.
+    """
+    rows = []
+    for code, info in by_set.items():
+        entry = {"foil": want_foil, "blueprint_ids": info["blueprint_ids"]}
+        best = check_card_price(entry)
+        cents = best.get("price", {}).get("cents") if best else None
+        rows.append((code, info["name"], cents))
+    return rows

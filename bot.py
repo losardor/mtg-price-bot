@@ -320,6 +320,10 @@ async def cmd_check(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await update.message.reply_text(missing)
         return
 
+    if isinstance(target, int):
+        await update.message.reply_text(f"Checking #{target} {matches[0]['name']}...")
+    else:
+        await update.message.reply_text(f"Checking \"{matches[0]['name']}\"...")
     for entry in matches:
         offers = await asyncio.to_thread(get_offers, entry)
         if offers:
@@ -356,7 +360,11 @@ async def cmd_sets(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         logger.exception("/sets failed for '%s'", canonical_name)
         await update.message.reply_text(f"Error reading CardTrader for \"{canonical_name}\".")
         return
-    await _reply_html(update, format_sets(canonical_name, foil, rows))
+    names = {}
+    for p in printings:
+        names.setdefault(p["set"].lower(), p.get("set_name") or p["set"].upper())
+    missing = [(code, name) for code, name in names.items() if code not in by_set]
+    await _reply_html(update, format_sets(canonical_name, foil, rows, missing))
 
 
 # ---------------------------------------------------------------------------
@@ -440,9 +448,25 @@ COMMANDS = {
 NEW_MESSAGES = filters.UpdateType.MESSAGE
 
 
+async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Log a failed command and say so in the chat, instead of failing silently."""
+    logger.error("Command failed", exc_info=context.error)
+    message = getattr(update, "effective_message", None)
+    if message is None:
+        return
+    try:
+        await message.reply_text(
+            "\u26a0\ufe0f That command failed. The error is in the bot log "
+            "(journalctl --user -u mtg-price-bot)."
+        )
+    except Exception:
+        logger.exception("Could not report the error in the chat")
+
+
 def register_handlers(app) -> None:
     for name, handler in COMMANDS.items():
         app.add_handler(CommandHandler(name, handler, filters=NEW_MESSAGES))
+    app.add_error_handler(on_error)
 
 
 def main() -> None:

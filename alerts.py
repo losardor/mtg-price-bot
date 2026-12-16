@@ -280,16 +280,28 @@ def format_watchlist(entries: list[dict]) -> str:
             f"{FOIL_MARK} foil \u00b7 {OK_MARK} at or below max \u00b7 /check &lt;#&gt; \u00b7 /remove &lt;#&gt;")
 
 
-def format_sets(card_name: str, foil: bool, rows: list[tuple[str, str, int | None]]) -> str:
-    """/sets: one row per printing, (code, set name, cheapest cents or None), cheapest first."""
+def format_sets(card_name: str, foil: bool, rows: list[tuple[str, str, int | None]],
+                missing: list[tuple[str, str]] = ()) -> str:
+    """/sets: one item per printing, (code, set name, cheapest cents or None), cheapest first.
+
+    Each edition name gets its own line, so long names are not cut to fit the
+    columns. `missing` lists the Scryfall printings CardTrader has no blueprint for.
+    """
     label = _esc(card_name) + (f" {FOIL_MARK} foil" if foil else "")
-    if not rows:
-        return f"<b>{label}</b>\nNo printings found on CardTrader."
-    ordered = sorted(rows, key=lambda r: (r[2] is None, r[2] or 0, r[0]))
-    cells = [[code.upper(), NONE_MARK if c is None else _amount(c), name] for code, name, c in ordered]
-    tbl = table(["Set", "From", "Edition"], cells, right={1}, flex=2)
-    return (f"<b>{label}</b>: {len(rows)} printing{'s' if len(rows) != 1 else ''}\n{tbl}\n"
-            f"From = cheapest {DEFAULT_MIN_CONDITION}+ EN/IT offer · use the code with set:")
+    total = len(rows) + len(missing)
+    out = []
+    if rows:
+        ordered = sorted(rows, key=lambda r: (r[2] is None, r[2] or 0, r[0]))
+        items = [(name, [code.upper(), NONE_MARK if c is None else _amount(c)]) for code, name, c in ordered]
+        out.append(f"<b>{label}</b>: {len(rows)} of {total} printing{'s' if total != 1 else ''} on CardTrader")
+        out.append(stacked_table(["Set", "From"], items, right={1}))
+        out.append(f"From = cheapest {DEFAULT_MIN_CONDITION}+ EN/IT offer \u00b7 use the code with set:")
+    else:
+        out.append(f"<b>{label}</b>\nNo printings found on CardTrader.")
+    if missing:
+        names = ", ".join(f"{code.upper()} ({name})" for code, name in sorted(missing))
+        out.append(f"Not on CardTrader: {_esc(names)}")
+    return "\n".join(out)
 
 
 def should_alert(card_entry: dict, new_price_cents: int) -> bool:

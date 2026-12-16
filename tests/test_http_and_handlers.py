@@ -194,6 +194,50 @@ def test_sets_command(monkeypatch):
     text = _replies(update)[-1]
     assert text.index("2X2") < text.index("MH2")  # cheapest first
     assert "39.00" in text and "45.00" in text
+    assert "Not on CardTrader" not in text
+
+
+def test_sets_names_printings_missing_on_cardtrader(monkeypatch):
+    import price_checker
+    printings = PRINTINGS + [{"id": "ccc", "set": "sld", "set_name": "Secret Lair Drop",
+                              "name": "Ragavan, Nimble Pilferer"}]
+    monkeypatch.setattr(scryfall, "search_card", lambda name: printings)
+    monkeypatch.setattr(cardtrader, "resolve_printings", lambda name, p: {
+        "mh2": {"name": "Modern Horizons 2", "blueprint_ids": [1]}})
+    monkeypatch.setattr(price_checker, "get_marketplace_products", lambda bp: [])
+    update = _msg_update("/sets Ragavan")
+    asyncio.run(bot.cmd_sets(update, None))
+    replies = _replies(update)
+    assert "Checking 3 printings" in replies[0]
+    assert "1 of 3 printings on CardTrader" in replies[-1]
+    assert "2X2" in replies[-1].split("Not on CardTrader:")[1]
+    assert "SLD (Secret Lair Drop)" in replies[-1]
+
+
+def test_check_by_number_says_checking_first(tmp_watchlist, monkeypatch):
+    import price_checker
+    watchlist.add_card("Shahrazad", False, 350.0, [1])
+    monkeypatch.setattr(price_checker, "get_marketplace_products", lambda bp: [])
+    update = _msg_update("/check 1")
+    asyncio.run(bot.cmd_check(update, None))
+    replies = _replies(update)
+    assert replies[0] == "Checking #1 Shahrazad..."
+    assert "No matching offers" in replies[-1]
+
+
+def test_failed_command_is_reported_in_chat():
+    update = MagicMock()
+    update.effective_message.reply_text = AsyncMock()
+    context = MagicMock()
+    context.error = RuntimeError("boom")
+    asyncio.run(bot.on_error(update, context))
+    assert "failed" in update.effective_message.reply_text.call_args.args[0]
+
+
+def test_error_handler_registered():
+    app = ApplicationBuilder().token("123456:TEST").build()
+    bot.register_handlers(app)
+    assert bot.on_error in app.error_handlers
 
 
 def test_scheduled_alert_is_html_and_marks_the_watch(tmp_watchlist, monkeypatch):

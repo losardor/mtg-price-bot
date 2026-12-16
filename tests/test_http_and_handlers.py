@@ -256,3 +256,58 @@ def test_scheduled_alert_is_html_and_marks_the_watch(tmp_watchlist, monkeypatch)
     assert app.bot.send_message.call_args.kwargs["parse_mode"] == "HTML"
     first, second = watchlist.get_all()
     assert first["last_alerted"] is not None and second["last_alerted"] is None
+
+
+# ---------------------------------------------------------------------------
+# 2026-12-16 on makerfaire-nuc: the /check 1 reply was lost to
+# telegram.error.NetworkError (httpx.ConnectError during TLS to Telegram).
+# ---------------------------------------------------------------------------
+
+from telegram.error import BadRequest, NetworkError
+
+
+def _no_sleep(monkeypatch):
+    async def instant(_):
+        return None
+    monkeypatch.setattr(bot.asyncio, "sleep", instant)
+
+
+def test_send_retries_network_errors(monkeypatch):
+    _no_sleep(monkeypatch)
+    send = AsyncMock(side_effect=[NetworkError("httpx.ConnectError: "), "sent"])
+    assert asyncio.run(bot.send_with_retry(send, "hi")) == "sent"
+    assert send.await_count == 2
+
+
+def test_send_gives_up_after_three_attempts(monkeypatch):
+    _no_sleep(monkeypatch)
+    send = AsyncMock(side_effect=NetworkError("down"))
+    try:
+        asyncio.run(bot.send_with_retry(send, "hi"))
+    except NetworkError:
+        pass
+    else:
+        raise AssertionError("should raise")
+    assert send.await_count == 3
+
+
+def test_send_does_not_retry_bad_request(monkeypatch):
+    _no_sleep(monkeypatch)
+    send = AsyncMock(side_effect=BadRequest("can't parse entities"))
+    try:
+        asyncio.run(bot.send_with_retry(send, "hi"))
+    except BadRequest:
+        pass
+    assert send.await_count == 1
+
+
+def test_check_reply_survives_one_dropped_connection(tmp_watchlist, monkeypatch):
+    import price_checker
+    _no_sleep(monkeypatch)
+    watchlist.add_card("Shahrazad", False, 350.0, [1])
+    monkeypatch.setattr(price_checker, "get_marketplace_products", lambda bp: [])
+    update = _msg_update("/check 1")
+    update.message.reply_text = AsyncMock(side_effect=[None, NetworkError("httpx.ConnectError: "), None])
+    asyncio.run(bot.cmd_check(update, None))
+    assert update.message.reply_text.await_count == 3
+    assert "No matching offers" in update.message.reply_text.call_args.args[0]

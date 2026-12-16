@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from telegram import Update
+from telegram.error import BadRequest, NetworkError
 from telegram.ext import ApplicationBuilder, CommandHandler, ContextTypes, filters
 
 import cardtrader
@@ -183,8 +184,37 @@ HELP_TEXT = (
 )
 
 
+SEND_ATTEMPTS = 3
+
+
+async def send_with_retry(send, *args, **kwargs):
+    """Call a Telegram send method, retrying network failures.
+
+    A dropped connection to Telegram (seen on the NUC as httpx.ConnectError
+    during TLS) lost a /check reply. BadRequest is a NetworkError subclass in
+    python-telegram-bot but means the message itself was refused, so it is
+    not retried.
+    """
+    for attempt in range(1, SEND_ATTEMPTS + 1):
+        try:
+            return await send(*args, **kwargs)
+        except BadRequest:
+            raise
+        except NetworkError as e:
+            if attempt == SEND_ATTEMPTS:
+                raise
+            wait = 2 ** (attempt - 1)
+            logger.warning("Telegram send failed (%s), retry %d/%d in %ds",
+                           e, attempt, SEND_ATTEMPTS - 1, wait)
+            await asyncio.sleep(wait)
+
+
+async def _reply(update: Update, text: str, **kwargs) -> None:
+    await send_with_retry(update.message.reply_text, text, **kwargs)
+
+
 async def _reply_html(update: Update, text: str) -> None:
-    await update.message.reply_text(text, parse_mode=PARSE_MODE, disable_web_page_preview=True)
+    await _reply(update, text, parse_mode=PARSE_MODE, disable_web_page_preview=True)
 
 
 async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -195,22 +225,22 @@ async def cmd_add(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     try:
         args = parse_add_args(update.message.text)
     except ValueError as e:
-        await update.message.reply_text(str(e))
+        await _reply(update, str(e))
         return
 
     foil_label = " (foil)" if args.foil else ""
-    await update.message.reply_text(f"Searching for \"{args.name}\"{foil_label}...")
+    await _reply(update, f"Searching for \"{args.name}\"{foil_label}...")
 
     # Resolve via Scryfall -> CardTrader
     try:
         printings = await asyncio.to_thread(scryfall.search_card, args.name)
     except Exception:
         logger.exception("Scryfall search failed for '%s'", args.name)
-        await update.message.reply_text(f"Error searching Scryfall for \"{args.name}\".")
+        await _reply(update, f"Error searching Scryfall for \"{args.name}\".")
         return
 
     if not printings:
-        await update.message.reply_text(f"Card \"{args.name}\" not found on Scryfall.")
+        await _reply(update, f"Card \"{args.name}\" not found on Scryfall.")
         return
 
     # Use the canonical name from Scryfall
@@ -223,7 +253,7 @@ async def cmd_add(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             codes = ", ".join(sorted(c.upper() for c in known))
             if len(codes) > 300:
                 codes = codes[:300] + "\u2026"
-            await update.message.reply_text(
+            await _reply(update, 
                 f"\"{canonical_name}\" was not printed in: {', '.join(u.upper() for u in unknown)}.\n"
                 f"Printings: {codes}\n"
                 f"/sets {canonical_name} shows them with prices."
@@ -235,13 +265,13 @@ async def cmd_add(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             cardtrader.resolve_blueprint_ids, canonical_name, printings, args.sets or None)
     except Exception:
         logger.exception("Blueprint resolution failed for '%s'", canonical_name)
-        await update.message.reply_text(
+        await _reply(update, 
             f"Error resolving CardTrader blueprints for \"{canonical_name}\"."
         )
         return
 
     if not blueprint_ids:
-        await update.message.reply_text(
+        await _reply(update, 
             f"Warning: No CardTrader blueprints found for \"{canonical_name}\". "
             f"Adding to watchlist anyway \u2014 price checks will return no results."
         )
@@ -261,7 +291,7 @@ async def cmd_add(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     )
 
     bp_count = len(blueprint_ids)
-    await update.message.reply_text(
+    await _reply(update, 
         f"\u2705 Watching {watch_label(entry)} "
         f"({bp_count} CardTrader blueprint{'s' if bp_count != 1 else ''})"
     )
@@ -271,23 +301,23 @@ async def cmd_remove(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     try:
         target = parse_remove_args(update.message.text)
     except ValueError as e:
-        await update.message.reply_text(str(e))
+        await _reply(update, str(e))
         return
 
     if isinstance(target, int):
         removed = watchlist.remove_by_id(target)
         if removed:
-            await update.message.reply_text(f"\u2705 Removed {watch_label(removed)}.")
+            await _reply(update, f"\u2705 Removed {watch_label(removed)}.")
         else:
-            await update.message.reply_text(f"No watch #{target}. /list shows the numbers.")
+            await _reply(update, f"No watch #{target}. /list shows the numbers.")
         return
 
     card_name, foil = target
     foil_label = " (foil)" if foil else ""
     if watchlist.remove_card(card_name, foil):
-        await update.message.reply_text(f"\u2705 Removed \"{card_name}\"{foil_label} from watchlist.")
+        await _reply(update, f"\u2705 Removed \"{card_name}\"{foil_label} from watchlist.")
     else:
-        await update.message.reply_text(f"\"{card_name}\"{foil_label} not found in watchlist.")
+        await _reply(update, f"\"{card_name}\"{foil_label} not found in watchlist.")
 
 
 async def cmd_list(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -300,9 +330,9 @@ async def cmd_check(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
     if target is None:
         if not entries:
-            await update.message.reply_text("Watchlist is empty.")
+            await _reply(update, "Watchlist is empty.")
             return
-        await update.message.reply_text(f"Checking prices for {len(entries)} watch(es)...")
+        await _reply(update, f"Checking prices for {len(entries)} watch(es)...")
         results = await asyncio.to_thread(check_all_prices, entries)
         for entry, cheapest in results:
             if cheapest:
@@ -317,9 +347,13 @@ async def cmd_check(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         matches = [e for e in entries if e["name"].lower() == target.lower()]
         missing = f"\"{target}\" not found in watchlist."
     if not matches:
-        await update.message.reply_text(missing)
+        await _reply(update, missing)
         return
 
+    if isinstance(target, int):
+        await _reply(update, f"Checking #{target} {matches[0]['name']}...")
+    else:
+        await _reply(update, f"Checking \"{matches[0]['name']}\"...")
     for entry in matches:
         offers = await asyncio.to_thread(get_offers, entry)
         if offers:
@@ -331,22 +365,22 @@ async def cmd_sets(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     try:
         card_name, foil = parse_sets_args(update.message.text)
     except ValueError as e:
-        await update.message.reply_text(str(e))
+        await _reply(update, str(e))
         return
 
     try:
         printings = await asyncio.to_thread(scryfall.search_card, card_name)
     except Exception:
         logger.exception("Scryfall search failed for '%s'", card_name)
-        await update.message.reply_text(f"Error searching Scryfall for \"{card_name}\".")
+        await _reply(update, f"Error searching Scryfall for \"{card_name}\".")
         return
     if not printings:
-        await update.message.reply_text(f"Card \"{card_name}\" not found on Scryfall.")
+        await _reply(update, f"Card \"{card_name}\" not found on Scryfall.")
         return
 
     canonical_name = printings[0].get("name", card_name)
     n_sets = len({p["set"] for p in printings})
-    await update.message.reply_text(
+    await _reply(update, 
         f"Checking {n_sets} printing{'s' if n_sets != 1 else ''} of \"{canonical_name}\" on CardTrader..."
     )
     try:
@@ -354,9 +388,13 @@ async def cmd_sets(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         rows = await asyncio.to_thread(cheapest_by_set, by_set, foil)
     except Exception:
         logger.exception("/sets failed for '%s'", canonical_name)
-        await update.message.reply_text(f"Error reading CardTrader for \"{canonical_name}\".")
+        await _reply(update, f"Error reading CardTrader for \"{canonical_name}\".")
         return
-    await _reply_html(update, format_sets(canonical_name, foil, rows))
+    names = {}
+    for p in printings:
+        names.setdefault(p["set"].lower(), p.get("set_name") or p["set"].upper())
+    missing = [(code, name) for code, name in names.items() if code not in by_set]
+    await _reply_html(update, format_sets(canonical_name, foil, rows, missing))
 
 
 # ---------------------------------------------------------------------------
@@ -408,7 +446,8 @@ async def scheduled_price_check(app) -> None:
             if should_alert(entry, price_cents):
                 text = format_alert(entry, cheapest)
                 try:
-                    await app.bot.send_message(
+                    await send_with_retry(
+                        app.bot.send_message,
                         chat_id=TELEGRAM_CHAT_ID, text=text,
                         parse_mode=PARSE_MODE, disable_web_page_preview=True,
                     )
@@ -440,9 +479,26 @@ COMMANDS = {
 NEW_MESSAGES = filters.UpdateType.MESSAGE
 
 
+async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Log a failed command and say so in the chat, instead of failing silently."""
+    logger.error("Command failed", exc_info=context.error)
+    message = getattr(update, "effective_message", None)
+    if message is None:
+        return
+    try:
+        await send_with_retry(
+            message.reply_text,
+            "\u26a0\ufe0f That command failed. The error is in the bot log "
+            "(journalctl --user -u mtg-price-bot)."
+        )
+    except Exception:
+        logger.exception("Could not report the error in the chat")
+
+
 def register_handlers(app) -> None:
     for name, handler in COMMANDS.items():
         app.add_handler(CommandHandler(name, handler, filters=NEW_MESSAGES))
+    app.add_error_handler(on_error)
 
 
 def main() -> None:

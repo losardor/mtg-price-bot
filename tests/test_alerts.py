@@ -157,8 +157,21 @@ class TestFormatSetsLayout:
         out = format_sets("Sol Ring", False, [("c21", "Commander 2021", 150), ("lea", "Limited Edition Alpha", None),
                                               ("cmm", "Commander Masters", 90)])
         lines = _pre_lines(out)
-        assert lines[1].startswith("CMM") and lines[2].startswith("C21") and lines[3].startswith("LEA")
+        assert lines[1] == "Commander Masters" and lines[2].split() == ["CMM", "0.90"]
+        assert lines[3] == "Commander 2021" and lines[5] == "Limited Edition Alpha"
         assert all(len(l) <= TABLE_WIDTH for l in lines)
+        assert "3 of 3 printings on CardTrader" in out
+
+    def test_long_edition_names_are_not_cut(self):
+        out = format_sets("Plateau", False, [("lea", "Limited Edition Alpha", 335063)])
+        assert "Limited Edition Alpha\n" in html.unescape(out)
+        assert "\u2026" not in out
+
+    def test_missing_printings_are_named(self):
+        out = format_sets("Plateau", False, [("3ed", "Revised Edition", 37464)],
+                          missing=[("ced", "Collectors' Edition"), ("30a", "30th Anniversary Edition")])
+        assert "1 of 3 printings on CardTrader" in out
+        assert "Not on CardTrader: 30A (30th Anniversary Edition), CED (Collectors' Edition)" in out
 
     def test_none(self):
         assert "No printings" in format_sets("X", False, [])

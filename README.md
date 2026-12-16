@@ -5,9 +5,11 @@ A Telegram bot that monitors Magic: The Gathering card prices on CardTrader.com 
 ## Features
 
 - Watch any MTG card with a price threshold (foil/non-foil)
+- Optionally limit a watch to some editions (`set:mh2,2x2`) and a minimum condition (`cond:nm`)
 - Automatic hourly price checks with Telegram alerts
-- Searches across all printings via Scryfall
-- Filters for Near Mint / Slightly Played, English / Italian listings
+- Searches across all printings via Scryfall, or only the chosen ones
+- English / Italian listings; condition SP or better unless the watch says otherwise
+- Messages use Telegram HTML with monospace tables sized for a phone (32 columns)
 - Cooldown logic to avoid alert spam
 
 ## Setup
@@ -45,20 +47,29 @@ python bot.py
 | Command | Description |
 |---------|-------------|
 | `/help` | Show available commands |
-| `/add <card name> <threshold> [foil]` | Add a card to the watchlist |
-| `/remove <card name> [foil]` | Remove a card from the watchlist |
-| `/list` | Show the current watchlist |
-| `/check` | Check prices for all watched cards |
-| `/check <card name>` | Check price for a specific card |
+| `/add <card> <max €> [foil] [set:<codes>] [cond:<grade>]` | Watch a card |
+| `/sets <card> [foil]` | Printings on CardTrader with set codes and the cheapest offer for each |
+| `/list` | Watchlist, numbered |
+| `/check` | Cheapest offer for every watch, in one table |
+| `/check <card or #>` | The three cheapest matching offers |
+| `/remove <#>` | Remove one watch by its number from `/list` |
+| `/remove <card> [foil]` | Remove every watch of that card |
+
+`set:` takes Scryfall set codes (CardTrader uses the same), comma-separated; without it any printing counts.
+`cond:` is the minimum grade on CardTrader's scale, MT > NM > SP > MP > PL > HP > PO (aliases: `ex`/`lp` = SP, `gd` = MP, `played` = PL, `poor` = PO); without it, SP.
+The same card can be watched several times with different filters; `/add` with the same card, foil, sets and condition updates the max price.
+Watches saved before this existed read as "any printing, SP or better", which is what was checked then.
 
 ### Examples
 
 ```
 /add Ragavan, Nimble Pilferer 45
-/add The One Ring 60
+/add Ragavan, Nimble Pilferer 50 set:mh2 cond:nm
+/add Sol Ring 3 set:cmm,c21
 /add Ragavan, Nimble Pilferer 120 foil
-/remove The One Ring
-/check Ragavan, Nimble Pilferer
+/sets The One Ring
+/check 2
+/remove 2
 ```
 
 ## Data

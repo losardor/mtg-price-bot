@@ -68,10 +68,9 @@ class TestCaseInsensitive:
 
 class TestUpdateCardPrice:
     def test_updates_all_fields(self, tmp_watchlist):
-        watchlist.add_card("Test Card", False, 10.0, [100])
+        added = watchlist.add_card("Test Card", False, 10.0, [100])
         watchlist.update_card_price(
-            name="Test Card",
-            foil=False,
+            watch_id=added["id"],
             price_cents=850,
             currency="EUR",
             condition="Near Mint",
@@ -79,6 +78,8 @@ class TestUpdateCardPrice:
             seller="seller_a",
             seller_country="IT",
             set_name="Modern Horizons 2",
+            set_code="mh2",
+            blueprint_id=100,
         )
         entry = watchlist.find_card("Test Card", False)
         assert entry["last_price_cents"] == 850
@@ -88,13 +89,15 @@ class TestUpdateCardPrice:
         assert entry["last_seller"] == "seller_a"
         assert entry["last_seller_country"] == "IT"
         assert entry["last_set"] == "Modern Horizons 2"
+        assert entry["last_set_code"] == "mh2"
+        assert entry["last_blueprint_id"] == 100
         assert entry["last_checked"] is not None
 
 
 class TestMarkAlerted:
     def test_sets_last_alerted(self, tmp_watchlist):
-        watchlist.add_card("Test Card", False, 10.0, [100])
-        watchlist.mark_alerted("Test Card", False)
+        added = watchlist.add_card("Test Card", False, 10.0, [100])
+        watchlist.mark_alerted(added["id"])
         entry = watchlist.find_card("Test Card", False)
         assert entry["last_alerted"] is not None
 
@@ -116,3 +119,58 @@ class TestPersistence:
         assert reloaded[0]["blueprint_ids"] == [1, 2]
         assert reloaded[1]["name"] == "Card B"
         assert reloaded[1]["foil"] is True
+
+
+class TestEditionAndCondition:
+    def test_new_entry_defaults(self, tmp_watchlist):
+        e = watchlist.add_card("Sol Ring", False, 3.0, [1])
+        assert e["id"] == 1
+        assert e["sets"] == []
+        assert e["min_condition"] == "SP"
+
+    def test_sets_normalised(self, tmp_watchlist):
+        e = watchlist.add_card("Sol Ring", False, 3.0, [1], sets=["CMM", "c21", "cmm"])
+        assert e["sets"] == ["c21", "cmm"]
+
+    def test_same_card_different_filters_are_separate_watches(self, tmp_watchlist):
+        a = watchlist.add_card("Ragavan", False, 50.0, [1], sets=["mh2"], min_condition="NM")
+        b = watchlist.add_card("Ragavan", False, 35.0, [1, 2])
+        assert (a["id"], b["id"]) == (1, 2)
+        assert len(watchlist.get_all()) == 2
+
+    def test_same_filters_update_threshold(self, tmp_watchlist):
+        watchlist.add_card("Ragavan", False, 50.0, [1], sets=["mh2"], min_condition="NM")
+        e = watchlist.add_card("ragavan", False, 45.0, [1], sets=["MH2"], min_condition="NM")
+        assert e["threshold_eur"] == 45.0
+        assert len(watchlist.get_all()) == 1
+
+    def test_ids_stay_stable_after_removal(self, tmp_watchlist):
+        watchlist.add_card("A", False, 1.0, [1])
+        watchlist.add_card("B", False, 1.0, [2])
+        watchlist.remove_by_id(2)
+        watchlist.add_card("C", False, 1.0, [3])
+        assert [e["id"] for e in watchlist.get_all()] == [1, 2]
+        watchlist.remove_by_id(1)
+        assert watchlist.add_card("D", False, 1.0, [4])["id"] == 3
+
+    def test_remove_by_id(self, tmp_watchlist):
+        watchlist.add_card("A", False, 1.0, [1])
+        assert watchlist.remove_by_id(1)["name"] == "A"
+        assert watchlist.remove_by_id(1) is None
+        assert watchlist.get_all() == []
+
+    def test_remove_by_name_removes_all_its_watches(self, tmp_watchlist):
+        watchlist.add_card("Ragavan", False, 50.0, [1], sets=["mh2"])
+        watchlist.add_card("Ragavan", False, 35.0, [1])
+        watchlist.add_card("Ragavan", True, 90.0, [1])
+        assert watchlist.remove_card("Ragavan", False) is True
+        assert [e["foil"] for e in watchlist.get_all()] == [True]
+
+    def test_old_file_is_migrated(self, tmp_watchlist, watchlist_entry_basic, watchlist_entry_foil):
+        old = [dict(watchlist_entry_basic), dict(watchlist_entry_foil)]
+        with open(tmp_watchlist, "w") as f:
+            json.dump(old, f)
+        entries = watchlist.get_all()
+        assert [e["id"] for e in entries] == [1, 2]
+        assert all(e["sets"] == [] and e["min_condition"] == "SP" for e in entries)
+        assert entries[1]["last_price_cents"] == 11000  # old data kept

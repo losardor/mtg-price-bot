@@ -1,5 +1,7 @@
+import asyncio
 import logging
 import os
+from dataclasses import dataclass, field
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from telegram import Update
@@ -8,9 +10,19 @@ from telegram.ext import ApplicationBuilder, CommandHandler, ContextTypes, filte
 import cardtrader
 import scryfall
 import watchlist
-from alerts import format_alert, format_price_report, format_watchlist, should_alert
+from alerts import (
+    PARSE_MODE,
+    format_alert,
+    format_check_summary,
+    format_offers,
+    format_sets,
+    format_watchlist,
+    should_alert,
+    watch_label,
+)
+from conditions import DEFAULT_MIN_CONDITION, parse_condition
 from config import CHECK_INTERVAL_HOURS, TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID
-from price_checker import check_all_prices, check_card_price
+from price_checker import check_all_prices, cheapest_by_set, get_offers
 
 try:
     # tgkit: token redaction in every record, httpx (which logs token URLs) at WARNING
@@ -28,66 +40,102 @@ logger = logging.getLogger(__name__)
 # Command parsing helpers
 # ---------------------------------------------------------------------------
 
-def parse_add_args(text: str) -> tuple[str, float, bool]:
-    """Parse `/add <card name> <threshold> [foil]`.
+ADD_USAGE = (
+    "Usage: /add <card name> <max price> [foil] [set:<codes>] [cond:<grade>]\n"
+    "e.g. /add Ragavan, Nimble Pilferer 50 set:mh2 cond:nm"
+)
 
-    Returns (card_name, threshold, is_foil).
-    """
-    parts = text.strip().split()
+
+@dataclass
+class AddArgs:
+    name: str
+    threshold: float
+    foil: bool = False
+    sets: list[str] = field(default_factory=list)
+    min_condition: str = DEFAULT_MIN_CONDITION
+
+
+def _strip_command(parts: list[str], command: str) -> list[str]:
+    if parts and parts[0].lower().startswith(f"/{command}"):
+        return parts[1:]
+    return parts
+
+
+def _pop_options(parts: list[str]) -> tuple[list[str], list[str], str | None]:
+    """Remove set:/cond: words from anywhere. Returns (rest, sets, condition code)."""
+    rest, sets, condition = [], [], None
+    for word in parts:
+        key, sep, value = word.partition(":")
+        key = key.lower()
+        if sep and key in ("set", "sets", "edition", "ed"):
+            codes = [c.strip().lower() for c in value.split(",") if c.strip()]
+            if not codes:
+                raise ValueError("set: needs at least one set code, e.g. set:mh2 or set:mh2,2x2")
+            sets.extend(codes)
+        elif sep and key in ("cond", "condition", "c"):
+            condition = parse_condition(value)
+        else:
+            rest.append(word)
+    return rest, sorted(set(sets)), condition
+
+
+def parse_add_args(text: str) -> AddArgs:
+    """Parse `/add <card name> <threshold> [foil] [set:<codes>] [cond:<grade>]`."""
+    parts = _strip_command(text.strip().split(), "add")
     if not parts:
-        raise ValueError("Usage: /add <card name> <threshold> [foil]")
+        raise ValueError(ADD_USAGE)
 
-    # Remove the /add command itself if present
-    if parts[0].lower().startswith("/add"):
-        parts = parts[1:]
-
-    if not parts:
-        raise ValueError("Usage: /add <card name> <threshold> [foil]")
+    parts, sets, condition = _pop_options(parts)
 
     foil = False
-    if parts[-1].lower() == "foil":
+    if parts and parts[-1].lower() == "foil":
         foil = True
         parts = parts[:-1]
 
     if not parts:
-        raise ValueError("Usage: /add <card name> <threshold> [foil]")
+        raise ValueError(ADD_USAGE)
 
-    # Last token should be the numeric threshold
+    # Last remaining token should be the numeric threshold
     try:
-        threshold = float(parts[-1])
+        threshold = float(parts[-1].replace(",", ".").lstrip("\u20ac"))
     except ValueError:
-        raise ValueError(
-            "Could not parse threshold. Usage: /add <card name> <threshold> [foil]"
-        )
+        raise ValueError("Could not parse the max price.\n" + ADD_USAGE)
 
     name_parts = parts[:-1]
     if not name_parts:
-        raise ValueError("Card name is missing. Usage: /add <card name> <threshold> [foil]")
+        raise ValueError("Card name is missing.\n" + ADD_USAGE)
 
-    card_name = " ".join(name_parts)
-    # Clean up trailing/leading commas from name
-    card_name = card_name.strip().rstrip(",").strip()
-    return card_name, threshold, foil
+    card_name = " ".join(name_parts).strip().rstrip(",").strip()
+    return AddArgs(card_name, threshold, foil, sets, condition or DEFAULT_MIN_CONDITION)
 
 
-def parse_check_args(text: str) -> str | None:
-    """Parse `/check [card name]`. Returns card name or None for all."""
-    parts = text.strip().split()
-    if parts and parts[0].lower().startswith("/check"):
-        parts = parts[1:]
+def _watch_number(parts: list[str]) -> int | None:
+    """3 or #3 as the only argument -> 3."""
+    if len(parts) == 1 and parts[0].lstrip("#").isdigit():
+        return int(parts[0].lstrip("#"))
+    return None
+
+
+def parse_check_args(text: str) -> str | int | None:
+    """Parse `/check [card name | #]`. None means all watches."""
+    parts = _strip_command(text.strip().split(), "check")
     if not parts:
         return None
+    number = _watch_number(parts)
+    if number is not None:
+        return number
     return " ".join(parts).strip()
 
 
-def parse_remove_args(text: str) -> tuple[str, bool]:
-    """Parse `/remove <card name> [foil]`. Returns (card_name, is_foil)."""
-    parts = text.strip().split()
-    if parts and parts[0].lower().startswith("/remove"):
-        parts = parts[1:]
-
+def parse_remove_args(text: str) -> int | tuple[str, bool]:
+    """Parse `/remove <#>` or `/remove <card name> [foil]`."""
+    parts = _strip_command(text.strip().split(), "remove")
     if not parts:
-        raise ValueError("Usage: /remove <card name> [foil]")
+        raise ValueError("Usage: /remove <#> (number from /list) or /remove <card name> [foil]")
+
+    number = _watch_number(parts)
+    if number is not None:
+        return number
 
     foil = False
     if parts[-1].lower() == "foil":
@@ -95,59 +143,96 @@ def parse_remove_args(text: str) -> tuple[str, bool]:
         parts = parts[:-1]
 
     if not parts:
-        raise ValueError("Card name is missing. Usage: /remove <card name> [foil]")
+        raise ValueError("Card name is missing. Usage: /remove <#> or /remove <card name> [foil]")
 
     card_name = " ".join(parts).strip().rstrip(",").strip()
     return card_name, foil
+
+
+def parse_sets_args(text: str) -> tuple[str, bool]:
+    """Parse `/sets <card name> [foil]`."""
+    parts = _strip_command(text.strip().split(), "sets")
+    foil = False
+    if parts and parts[-1].lower() == "foil":
+        foil = True
+        parts = parts[:-1]
+    if not parts:
+        raise ValueError("Usage: /sets <card name> [foil]")
+    return " ".join(parts).strip().rstrip(",").strip(), foil
 
 
 # ---------------------------------------------------------------------------
 # Telegram command handlers
 # ---------------------------------------------------------------------------
 
+HELP_TEXT = (
+    "<b>Scrollrack</b> \U0001f0cf CardTrader price alerts\n"
+    "\n"
+    "<b>/add</b> &lt;card&gt; &lt;max \u20ac&gt; [foil] [set:&lt;codes&gt;] [cond:&lt;grade&gt;]\n"
+    "  /add Ragavan, Nimble Pilferer 50 set:mh2 cond:nm\n"
+    "  /add Sol Ring 3 set:cmm,c21\n"
+    "  set: limits to those printings (default: any)\n"
+    "  cond: minimum grade MT &gt; NM &gt; SP &gt; MP &gt; PL &gt; HP &gt; PO (default: SP)\n"
+    "<b>/sets</b> &lt;card&gt; [foil] \u2014 printings, set codes, cheapest offers\n"
+    "<b>/list</b> \u2014 watchlist\n"
+    "<b>/check</b> \u2014 all prices now \u00b7 <b>/check</b> &lt;card or #&gt; \u2014 cheapest offers\n"
+    "<b>/remove</b> &lt;#&gt; or &lt;card&gt; [foil]\n"
+    "<b>/help</b> \u2014 this message\n"
+    "\n"
+    "Offers count when in English or Italian and the seller is not on vacation."
+)
+
+
+async def _reply_html(update: Update, text: str) -> None:
+    await update.message.reply_text(text, parse_mode=PARSE_MODE, disable_web_page_preview=True)
+
+
 async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    text = (
-        "MTG Price Alert Bot \U0001f0cf\n"
-        "\n"
-        "/add <card name> <threshold> [foil] \u2014 Watch a card\n"
-        "/remove <card name> [foil] \u2014 Remove from watchlist\n"
-        "/list \u2014 Show watchlist\n"
-        "/check \u2014 Check all prices now\n"
-        "/check <card name> \u2014 Check a specific card\n"
-        "/help \u2014 Show this message"
-    )
-    await update.message.reply_text(text)
+    await _reply_html(update, HELP_TEXT)
 
 
 async def cmd_add(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     try:
-        card_name, threshold, foil = parse_add_args(update.message.text)
+        args = parse_add_args(update.message.text)
     except ValueError as e:
         await update.message.reply_text(str(e))
         return
 
-    foil_label = " (foil)" if foil else ""
-    await update.message.reply_text(
-        f"Searching for \"{card_name}\"{foil_label}..."
-    )
+    foil_label = " (foil)" if args.foil else ""
+    await update.message.reply_text(f"Searching for \"{args.name}\"{foil_label}...")
 
     # Resolve via Scryfall -> CardTrader
     try:
-        printings = scryfall.search_card(card_name)
+        printings = await asyncio.to_thread(scryfall.search_card, args.name)
     except Exception:
-        logger.exception("Scryfall search failed for '%s'", card_name)
-        await update.message.reply_text(f"Error searching Scryfall for \"{card_name}\".")
+        logger.exception("Scryfall search failed for '%s'", args.name)
+        await update.message.reply_text(f"Error searching Scryfall for \"{args.name}\".")
         return
 
     if not printings:
-        await update.message.reply_text(f"Card \"{card_name}\" not found on Scryfall.")
+        await update.message.reply_text(f"Card \"{args.name}\" not found on Scryfall.")
         return
 
     # Use the canonical name from Scryfall
-    canonical_name = printings[0].get("name", card_name)
+    canonical_name = printings[0].get("name", args.name)
+
+    if args.sets:
+        known = {p["set"].lower() for p in printings}
+        unknown = [s for s in args.sets if s not in known]
+        if unknown:
+            codes = ", ".join(sorted(c.upper() for c in known))
+            if len(codes) > 300:
+                codes = codes[:300] + "\u2026"
+            await update.message.reply_text(
+                f"\"{canonical_name}\" was not printed in: {', '.join(u.upper() for u in unknown)}.\n"
+                f"Printings: {codes}\n"
+                f"/sets {canonical_name} shows them with prices."
+            )
+            return
 
     try:
-        blueprint_ids = cardtrader.resolve_blueprint_ids(canonical_name, printings)
+        blueprint_ids = await asyncio.to_thread(
+            cardtrader.resolve_blueprint_ids, canonical_name, printings, args.sets or None)
     except Exception:
         logger.exception("Blueprint resolution failed for '%s'", canonical_name)
         await update.message.reply_text(
@@ -167,81 +252,111 @@ async def cmd_add(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
     entry = watchlist.add_card(
         name=canonical_name,
-        foil=foil,
-        threshold_eur=threshold,
+        foil=args.foil,
+        threshold_eur=args.threshold,
         blueprint_ids=blueprint_ids,
         added_by=added_by,
+        sets=args.sets,
+        min_condition=args.min_condition,
     )
 
-    threshold_str = f"\u20ac{threshold:.2f}"
     bp_count = len(blueprint_ids)
     await update.message.reply_text(
-        f"\u2705 Added \"{canonical_name}\"{foil_label} with threshold {threshold_str} "
-        f"({bp_count} blueprint{'s' if bp_count != 1 else ''} found)"
+        f"\u2705 Watching {watch_label(entry)} "
+        f"({bp_count} CardTrader blueprint{'s' if bp_count != 1 else ''})"
     )
 
 
 async def cmd_remove(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     try:
-        card_name, foil = parse_remove_args(update.message.text)
+        target = parse_remove_args(update.message.text)
     except ValueError as e:
         await update.message.reply_text(str(e))
         return
 
+    if isinstance(target, int):
+        removed = watchlist.remove_by_id(target)
+        if removed:
+            await update.message.reply_text(f"\u2705 Removed {watch_label(removed)}.")
+        else:
+            await update.message.reply_text(f"No watch #{target}. /list shows the numbers.")
+        return
+
+    card_name, foil = target
     foil_label = " (foil)" if foil else ""
-    removed = watchlist.remove_card(card_name, foil)
-    if removed:
+    if watchlist.remove_card(card_name, foil):
         await update.message.reply_text(f"\u2705 Removed \"{card_name}\"{foil_label} from watchlist.")
     else:
         await update.message.reply_text(f"\"{card_name}\"{foil_label} not found in watchlist.")
 
 
 async def cmd_list(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    entries = watchlist.get_all()
-    text = format_watchlist(entries)
-    await update.message.reply_text(text)
+    await _reply_html(update, format_watchlist(watchlist.get_all()))
 
 
 async def cmd_check(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    card_name = parse_check_args(update.message.text)
+    target = parse_check_args(update.message.text)
+    entries = watchlist.get_all()
 
-    if card_name:
-        # Check specific card (both foil and non-foil if both exist)
-        entries = watchlist.get_all()
-        matches = [
-            e for e in entries if e["name"].lower() == card_name.lower()
-        ]
-        if not matches:
-            await update.message.reply_text(f"\"{card_name}\" not found in watchlist.")
-            return
-
-        await update.message.reply_text(f"Checking price for \"{card_name}\"...")
-        for entry in matches:
-            cheapest = check_card_price(entry)
-            if cheapest:
-                _update_entry_from_product(entry, cheapest)
-                text = format_price_report(entry, cheapest)
-            else:
-                foil_label = " (foil)" if entry.get("foil") else ""
-                text = f"{entry['name']}{foil_label}\n\nNo acceptable offers found."
-            await update.message.reply_text(text)
-    else:
-        # Check all cards
-        entries = watchlist.get_all()
+    if target is None:
         if not entries:
             await update.message.reply_text("Watchlist is empty.")
             return
-
-        await update.message.reply_text(f"Checking prices for {len(entries)} card(s)...")
-        results = check_all_prices(entries)
+        await update.message.reply_text(f"Checking prices for {len(entries)} watch(es)...")
+        results = await asyncio.to_thread(check_all_prices, entries)
         for entry, cheapest in results:
             if cheapest:
                 _update_entry_from_product(entry, cheapest)
-                text = format_price_report(entry, cheapest)
-            else:
-                foil_label = " (foil)" if entry.get("foil") else ""
-                text = f"{entry['name']}{foil_label}\n\nNo acceptable offers found."
-            await update.message.reply_text(text)
+        await _reply_html(update, format_check_summary(results))
+        return
+
+    if isinstance(target, int):
+        matches = [e for e in entries if e["id"] == target]
+        missing = f"No watch #{target}. /list shows the numbers."
+    else:
+        matches = [e for e in entries if e["name"].lower() == target.lower()]
+        missing = f"\"{target}\" not found in watchlist."
+    if not matches:
+        await update.message.reply_text(missing)
+        return
+
+    for entry in matches:
+        offers = await asyncio.to_thread(get_offers, entry)
+        if offers:
+            _update_entry_from_product(entry, offers[0])
+        await _reply_html(update, format_offers(entry, offers))
+
+
+async def cmd_sets(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    try:
+        card_name, foil = parse_sets_args(update.message.text)
+    except ValueError as e:
+        await update.message.reply_text(str(e))
+        return
+
+    try:
+        printings = await asyncio.to_thread(scryfall.search_card, card_name)
+    except Exception:
+        logger.exception("Scryfall search failed for '%s'", card_name)
+        await update.message.reply_text(f"Error searching Scryfall for \"{card_name}\".")
+        return
+    if not printings:
+        await update.message.reply_text(f"Card \"{card_name}\" not found on Scryfall.")
+        return
+
+    canonical_name = printings[0].get("name", card_name)
+    n_sets = len({p["set"] for p in printings})
+    await update.message.reply_text(
+        f"Checking {n_sets} printing{'s' if n_sets != 1 else ''} of \"{canonical_name}\" on CardTrader..."
+    )
+    try:
+        by_set = await asyncio.to_thread(cardtrader.resolve_printings, canonical_name, printings)
+        rows = await asyncio.to_thread(cheapest_by_set, by_set, foil)
+    except Exception:
+        logger.exception("/sets failed for '%s'", canonical_name)
+        await update.message.reply_text(f"Error reading CardTrader for \"{canonical_name}\".")
+        return
+    await _reply_html(update, format_sets(canonical_name, foil, rows))
 
 
 # ---------------------------------------------------------------------------
@@ -253,11 +368,10 @@ def _update_entry_from_product(entry: dict, product: dict) -> None:
     props = product.get("properties_hash", {})
     price = product.get("price", {})
     user = product.get("user", {})
-    expansion = product.get("expansion", {})
+    expansion = product.get("expansion", {}) or {}
 
     watchlist.update_card_price(
-        name=entry["name"],
-        foil=entry["foil"],
+        watch_id=entry["id"],
         price_cents=price.get("cents", 0),
         currency=price.get("currency", "EUR"),
         condition=props.get("condition", ""),
@@ -265,6 +379,8 @@ def _update_entry_from_product(entry: dict, product: dict) -> None:
         seller=user.get("username", ""),
         seller_country=user.get("country_code", ""),
         set_name=expansion.get("name_en", ""),
+        set_code=(expansion.get("code") or "").lower() or None,
+        blueprint_id=product.get("blueprint_id"),
     )
 
 
@@ -281,7 +397,7 @@ async def scheduled_price_check(app) -> None:
             logger.info("Watchlist is empty, skipping scheduled check.")
             return
 
-        results = check_all_prices(entries)
+        results = await asyncio.to_thread(check_all_prices, entries)
         for entry, cheapest in results:
             if cheapest is None:
                 continue
@@ -292,8 +408,11 @@ async def scheduled_price_check(app) -> None:
             if should_alert(entry, price_cents):
                 text = format_alert(entry, cheapest)
                 try:
-                    await app.bot.send_message(chat_id=TELEGRAM_CHAT_ID, text=text)
-                    watchlist.mark_alerted(entry["name"], entry["foil"])
+                    await app.bot.send_message(
+                        chat_id=TELEGRAM_CHAT_ID, text=text,
+                        parse_mode=PARSE_MODE, disable_web_page_preview=True,
+                    )
+                    watchlist.mark_alerted(entry["id"])
                     logger.info("Sent alert for '%s'", entry["name"])
                 except Exception:
                     logger.exception("Failed to send alert for '%s'", entry["name"])
@@ -313,6 +432,7 @@ COMMANDS = {
     "remove": cmd_remove,
     "list": cmd_list,
     "check": cmd_check,
+    "sets": cmd_sets,
 }
 
 # New messages only. PTB's CommandHandler also matches edited messages by

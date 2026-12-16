@@ -82,3 +82,33 @@ class TestIsAcceptable:
             "on_vacation": True,
         }
         assert is_acceptable(product, want_foil=False) is False
+
+
+def _p(condition="Near Mint", code="mh2", lang="en"):
+    return {"properties_hash": {"condition": condition, "mtg_language": lang, "mtg_foil": False},
+            "on_vacation": False, "expansion": {"code": code}}
+
+
+class TestConditionAndSet:
+    def test_min_condition_is_inclusive(self):
+        assert is_acceptable(_p("Near Mint"), False, min_condition="NM")
+        assert not is_acceptable(_p("Slightly Played"), False, min_condition="NM")
+        assert is_acceptable(_p("Mint"), False, min_condition="NM")
+
+    def test_looser_condition(self):
+        assert is_acceptable(_p("Moderately Played"), False, min_condition="MP")
+        assert is_acceptable(_p("Played"), False, min_condition="PL")
+        assert not is_acceptable(_p("Heavily Played"), False, min_condition="PL")
+        assert is_acceptable(_p("Poor"), False, min_condition="PO")
+
+    def test_unknown_condition_rejected(self):
+        assert not is_acceptable(_p("Graded"), False, min_condition="PO")
+
+    def test_set_filter(self):
+        assert is_acceptable(_p(code="MH2"), False, sets=["mh2"])
+        assert not is_acceptable(_p(code="2X2"), False, sets=["mh2"])
+
+    def test_set_filter_ignores_offer_without_expansion_code(self):
+        p = _p()
+        p["expansion"] = {}
+        assert is_acceptable(p, False, sets=["mh2"])
